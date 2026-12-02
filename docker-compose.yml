@@ -1,0 +1,364 @@
+# Шаблон развёртывания ТОЛЬКО воркеров convertor на удалённом worker-хосте.
+#
+# На хосте: Makefile, docker-compose.yml, .env (из .env.example); для GPU — ai.cuda.Dockerfile.
+# Клон репозитория не нужен: воркеры запускаются из готовых релизных образов Harbor
+# (${IMAGE_NS}/<образ>:${IMAGE_TAG}). Исключение — CUDA-вариант AI-воркера: он в Harbor
+# не публикуется и собирается на самом GPU-хосте по соседнему ai.cuda.Dockerfile
+# (код приходит из опубликованного ${IMAGE_NS}/worker-ai-base:${IMAGE_TAG}).
+#
+# Управление — только через Makefile (`make help`): он валидирует .env и не называет
+# сервисы явно в `docker compose up`, иначе Compose включил бы их профили в обход
+# COMPOSE_PROFILES.
+#
+# Один сервис = один профиль: document | audio | video | image | data | ai | ai-cuda |
+# telemetry. Набор на хосте задаётся одной переменной COMPOSE_PROFILES в .env.
+#
+# Воркеры — WS-клиенты публичного gateway (GATEWAY_WS_URL) и Symfony API (API_BASE_URL);
+# KeyDB/S3 не трогают, входящих портов не открывают. Сеть и том — только Compose-owned.
+#
+# Имена контейнеров, сети и тома совпадают с корневым docker-compose.yml репозитория:
+# хост, раньше запущенный из клона с тем же COMPOSE_PROJECT_NAME, переходит на шаблон
+# без смены WORKER_ID (имён consumer'ов) и без потери кэша моделей AI.
+
+name: ${COMPOSE_PROJECT_NAME:?задайте COMPOSE_PROJECT_NAME в .env - уникальное имя проекта на этом хосте}
+
+# Логи: локальный json-file с ротацией (fluent-bit на worker-хосте не нужен).
+x-logging: &logging
+    driver: json-file
+    options:
+        max-size: "${LOG_MAX_SIZE:-20m}"
+        max-file: "${LOG_MAX_FILE:-5}"
+
+# Общие настройки контейнера воркера. Все образы воркеров уже запускают процесс через
+# tini (ENTRYPOINT) от пользователя app (uid 1000), поэтому `init: true` не ставим
+# (иначе предупреждение Tini), а cap_drop ALL безопасен. read_only не включаем:
+# воркеры пишут входы/результаты в WORK_DIR внутри контейнера, LibreOffice/ImageMagick
+# и ML-библиотеки - во временные каталоги и $HOME; tmpfs вместо них расходовал бы память
+# контейнера на файлы до 100 МиБ и приводил бы к OOM на слабых хостах.
+x-worker: &worker
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    logging: *logging
+    networks: [default]
+
+# Транспорт и идентичность — общие для всех воркеров. Критичные значения без дефолта:
+# пустое значение роняет любую команду Compose с понятным сообщением.
+x-worker-env: &worker-env
+    APP_ENV: ${APP_ENV:-prod}
+    TZ: ${TZ:-UTC}
+    # Канонический host воркера (колонка host в worker_capabilities, телеметрия).
+    WORKER_HOST: ${HOST_NAME:?задайте HOST_NAME в .env - каноническое имя хоста (строчные буквы, цифры, дефис, точка)}
+    GATEWAY_WS_URL: ${GATEWAY_WS_URL:?задайте GATEWAY_WS_URL в .env}
+    API_BASE_URL: ${API_BASE_URL:?задайте API_BASE_URL в .env}
+    WORKER_API_TOKEN: ${WORKER_API_TOKEN:?задайте WORKER_API_TOKEN в .env - тот же токен, что на главном сервере}
+    # Обязательно 1: gateway выдаёт задания только по протоколу v2 (chunked-загрузка).
+    WS_CHUNKED_RESULT_UPLOAD: ${WS_CHUNKED_RESULT_UPLOAD:?задайте WS_CHUNKED_RESULT_UPLOAD=1 в .env}
+    WORK_DIR: /tmp/worker
+
+# Параметры AI-моделей — общие для CPU- и CUDA-варианта (на хосте работает один из них).
+# Дефолты совпадают с workers/ai/config.py; устройство задаётся в самих сервисах.
+x-ai-env: &ai-env
+    WHISPER_MODEL: ${WHISPER_MODEL:-base}
+    # Пусто = автовыбор по устройству: float16 на cuda, int8 на cpu.
+    WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-}
+    STREAM_WINDOW_SEC: ${STREAM_WINDOW_SEC:-20}
+    STREAM_OVERLAP_SEC: ${STREAM_OVERLAP_SEC:-2}
+    TTS_ENGINE: ${TTS_ENGINE:-espeak}
+    # llamacpp (встроенный) или ollama - ТОЛЬКО локальная LLM по API (на этом хосте или в
+    # его LAN). Внешние API (OpenAI-совместимые провайдеры, worker-api) - только на xakkifin.
+    LLM_BACKEND: ${LLM_BACKEND:-llamacpp}
+    OLLAMA_URL: ${OLLAMA_URL:-http://localhost:11434}
+    OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
+    LLM_MODEL_REPO: ${LLM_MODEL_REPO:-Qwen/Qwen2.5-0.5B-Instruct-GGUF}
+    LLM_MODEL_FILE: ${LLM_MODEL_FILE:-qwen2.5-0.5b-instruct-q4_k_m.gguf}
+    LLM_MODEL_PATH: ${LLM_MODEL_PATH:-}
+    LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1024}
+    LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.7}
+    LLM_SYSTEM_PROMPT: ${LLM_SYSTEM_PROMPT:-}
+
+services:
+    worker-libreoffice:
+        <<: *worker
+        profiles: ["document"]
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-libreoffice:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        pull_policy: ${WORKER_PULL_POLICY:-missing}
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-libreoffice
+        environment:
+            <<: *worker-env
+            WORKER_MODULE: workers.libreoffice.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-libreoffice
+            WORKER_TYPE: document
+            WS_SLOTS: ${DOCUMENT_WS_SLOTS:-1}
+        deploy:
+            resources:
+                limits:
+                    cpus: "${DOCUMENT_CPUS:-2}"
+                    memory: ${DOCUMENT_MEM:-768M}
+        healthcheck:
+            test: ["CMD", "soffice", "--version"]
+            interval: ${HEALTHCHECK_INTERVAL:-30s}
+            timeout: 10s
+            retries: 3
+            start_period: 20s
+
+    # Процесс workers.ffmpeg сам открывает две WS-сессии - <WORKER_ID>-audio и
+    # <WORKER_ID>-video (workers/ffmpeg/__main__.py): один контейнер = один воркер audio
+    # и один video. Включается профилем audio или video.
+    worker-ffmpeg: &ffmpeg
+        <<: *worker
+        profiles: ["audio", "video"]
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ffmpeg:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        pull_policy: ${WORKER_PULL_POLICY:-missing}
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-ffmpeg
+        environment:
+            <<: *worker-env
+            WORKER_MODULE: workers.ffmpeg.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-ffmpeg
+            # Базовый тип для валидации конфигурации; сессии audio/video задаёт __main__.
+            WORKER_TYPE: audio
+            WS_SLOTS: ${FFMPEG_WS_SLOTS:-1}
+        deploy:
+            resources:
+                limits:
+                    cpus: "${FFMPEG_CPUS:-4}"
+                    memory: ${FFMPEG_MEM:-1G}
+        healthcheck:
+            test: ["CMD", "ffmpeg", "-version"]
+            interval: ${HEALTHCHECK_INTERVAL:-30s}
+            timeout: 5s
+            retries: 3
+            start_period: 10s
+
+    # Второй ffmpeg-контейнер (профиль ffmpeg2): ещё один воркер audio и один video -
+    # для мощных хостов.
+    worker-ffmpeg-2:
+        <<: *ffmpeg
+        profiles: ["ffmpeg2"]
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-ffmpeg-2
+        environment:
+            <<: *worker-env
+            WORKER_MODULE: workers.ffmpeg.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-ffmpeg-2
+            WORKER_TYPE: audio
+            WS_SLOTS: ${FFMPEG_WS_SLOTS:-1}
+
+    worker-image: &image-worker
+        <<: *worker
+        # Второй экземпляр наследует те же образ, лимиты и healthcheck.
+        profiles: ["image"]
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-image:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        pull_policy: ${WORKER_PULL_POLICY:-missing}
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-image
+        environment:
+            <<: *worker-env
+            WORKER_MODULE: workers.image.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-image
+            WORKER_TYPE: image
+            WS_SLOTS: ${IMAGE_WS_SLOTS:-1}
+        deploy:
+            resources:
+                limits:
+                    cpus: "${IMAGE_CPUS:-2}"
+                    memory: ${IMAGE_MEM:-512M}
+        healthcheck:
+            test: ["CMD", "convert", "-version"]
+            interval: ${HEALTHCHECK_INTERVAL:-30s}
+            timeout: 5s
+            retries: 3
+            start_period: 10s
+
+    worker-image-2:
+        <<: *image-worker
+        profiles: ["image2"]
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-image-2
+        environment:
+            <<: *worker-env
+            WORKER_MODULE: workers.image.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-image-2
+            WORKER_TYPE: image
+            WS_SLOTS: ${IMAGE_WS_SLOTS:-1}
+
+    worker-data:
+        <<: *worker
+        profiles: ["data"]
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-data:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        pull_policy: ${WORKER_PULL_POLICY:-missing}
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-data
+        environment:
+            <<: *worker-env
+            WORKER_MODULE: workers.data.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-data
+            WORKER_TYPE: data
+            WS_SLOTS: ${DATA_WS_SLOTS:-1}
+        deploy:
+            resources:
+                limits:
+                    cpus: "${DATA_CPUS:-1}"
+                    memory: ${DATA_MEM:-512M}
+        healthcheck:
+            # Импорту pandas при малом лимите CPU нужен запас по timeout.
+            test: ["CMD", "python3", "-c", "import pandas, yaml, lxml; print('ok')"]
+            interval: ${HEALTHCHECK_INTERVAL:-30s}
+            timeout: 30s
+            retries: 3
+            start_period: 30s
+
+    # AI на CPU: опубликованный образ worker-ai-cpu. Не включать вместе с ai-cuda.
+    worker-ai:
+        <<: *worker
+        profiles: ["ai"]
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ai-cpu:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        pull_policy: ${WORKER_PULL_POLICY:-missing}
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-ai
+        hostname: ${COMPOSE_PROJECT_NAME}-worker-ai
+        stop_grace_period: 60s
+        volumes:
+            - worker-ai-models:/home/app/.cache/huggingface
+        environment:
+            <<: [*worker-env, *ai-env]
+            WORKER_MODULE: workers.ai.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-ai
+            WORKER_TYPE: ai
+            WS_SLOTS: ${AI_WS_SLOTS:-1}
+            WS_EMBEDDING_BATCH_PROFILE: ${AI_EMBEDDING_BATCH_PROFILE:-}
+            CPU_EMBEDDING_BATCH_FP32: ${CPU_EMBEDDING_BATCH_FP32:-0}
+            WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+            # Пустое значение недопустимо (workers/ai/config.py), поэтому всегда с дефолтом.
+            EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cpu}
+        command: ["python3", "-m", "workers.ai"]
+        deploy:
+            resources:
+                limits:
+                    cpus: "${AI_CPUS:-2}"
+                    memory: ${AI_MEM:-4G}
+        healthcheck:
+            test: ["CMD", "python3", "-c", "import faster_whisper, webrtcvad, workers.common"]
+            interval: 60s
+            timeout: 15s
+            retries: 3
+            start_period: 60s
+
+    # AI на GPU (CUDA). Образ в Harbor не публикуется: собирается здесь же из
+    # ai.cuda.Dockerfile поверх опубликованного
+    # worker-ai-base (весь код воркера). Сборка/обновление - `make build-ai-cuda` /
+    # `make update`: они заранее тянут свежий worker-ai-base (без этого BuildKit
+    # молча взял бы старый локальный тег). pull_policy: build - `docker compose pull`
+    # этот сервис пропускает, `up` пересобирает его из кэша.
+    worker-ai-cuda:
+        <<: *worker
+        profiles: ["ai-cuda"]
+        image: ${AI_CUDA_IMAGE:-worker-ai-cuda:local}
+        pull_policy: build
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-ai-cuda
+        hostname: ${COMPOSE_PROJECT_NAME}-worker-ai-cuda
+        stop_grace_period: 60s
+        # GPU через CDI (спека nvidia-ctk, напр. /var/run/cdi/nvidia.yaml): не требует
+        # зарегистрированного runtime nvidia и работает с runc; на WSL2 спека,
+        # сгенерированная в режиме wsl, пробрасывает /dev/dxg и библиотеки драйвера.
+        devices:
+            - ${AI_CUDA_DEVICE:-nvidia.com/gpu=all}
+        volumes:
+            - worker-ai-models:/home/app/.cache/huggingface
+        environment:
+            <<: [*worker-env, *ai-env]
+            WORKER_MODULE: workers.ai.worker
+            WORKER_ID: ${COMPOSE_PROJECT_NAME}-worker-ai-cuda
+            WORKER_TYPE: ai
+            WS_SLOTS: ${AI_CUDA_WS_SLOTS:-1}
+            WS_EMBEDDING_BATCH_PROFILE: ${AI_CUDA_EMBEDDING_BATCH_PROFILE:-}
+            WS_EMBEDDING_BATCH_CUDA_MAX_JOBS: ${AI_CUDA_EMBEDDING_BATCH_MAX_JOBS:-}
+            WS_EMBEDDING_BATCH_CUDA_MAX_TEXTS: ${AI_CUDA_EMBEDDING_BATCH_MAX_TEXTS:-}
+            # Явно cuda: без GPU воркер упадёт заметно, а не уйдёт молча на CPU.
+            WHISPER_DEVICE: ${WHISPER_DEVICE:-cuda}
+            EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cuda}
+        command: ["python3", "-m", "workers.ai"]
+        deploy:
+            resources:
+                limits:
+                    cpus: "${AI_CUDA_CPUS:-4}"
+                    memory: ${AI_CUDA_MEM:-8G}
+        healthcheck:
+            test: ["CMD", "python3", "-c", "import faster_whisper, webrtcvad, workers.common"]
+            interval: 60s
+            timeout: 15s
+            retries: 3
+            start_period: 60s
+        build:
+            # Dockerfile ничего не копирует из контекста (только COPY --from), BuildKit
+            # передаёт из контекста лишь используемые файлы - .env в сборку не попадает.
+            context: .
+            dockerfile: ai.cuda.Dockerfile
+            args:
+                AI_BASE_IMAGE: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ai-base:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+                # Проверяются `make check` при активном ai-cuda (V100: 70 и 7.0).
+                CUDA_ARCH: ${CUDA_ARCH:-}
+                TORCH_CUDA_ARCH: ${TORCH_CUDA_ARCH:-}
+                # cu128 не содержит ядер sm_70 и старше по возрасту: для V100 нужен cu126.
+                TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu128}
+                WITH_LLAMACPP: ${WITH_LLAMACPP:-0}
+                # Происхождение кода: Makefile берёт его из меток worker-ai-base.
+                APP_VER: ${AI_CUDA_APP_VER:-0}
+                GIT_REVISION: ${AI_CUDA_GIT_REVISION:-unknown}
+                SOURCE_STATE: ${AI_CUDA_SOURCE_STATE:-unknown}
+                IMAGE_REPOSITORY: worker-ai-cuda
+                WORKER_BUILD: ""
+
+    # Хост-телеметрия (опционально, профиль telemetry). Отдельный allowlist-файл на
+    # хосте не нужен: при старте пишется корректный пустой allowlist (initial-empty-v1)
+    # в собственный tmpfs, поэтому сбор идёт только по хосту, без CPU отдельных
+    # воркеров (их cgroup-карту умеет строить лишь deploy/generate-allowlist.py из
+    # репозитория). Воркеры от этого сервиса не зависят.
+    host-telemetry:
+        profiles: ["telemetry"]
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-host-telemetry:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        pull_policy: ${WORKER_PULL_POLICY:-missing}
+        container_name: ${COMPOSE_PROJECT_NAME}-host-telemetry
+        restart: unless-stopped
+        # В образе нет tini: init нужен, чтобы SIGTERM останавливал контейнер сразу.
+        init: true
+        read_only: true
+        cap_drop: [ALL]
+        security_opt: ["no-new-privileges:true"]
+        logging: *logging
+        networks: [default]
+        tmpfs:
+            - /tmp:rw,noexec,nosuid,nodev,size=1m,uid=1000,gid=1000,mode=0700
+        entrypoint:
+            - sh
+            - -c
+            - >-
+              umask 077 &&
+              printf '%s\n' '{"version": 1, "provenance": {"source": "deployment", "format": "initial-empty-v1"}, "workers": {}}' > /tmp/allowlist.json &&
+              exec python3 -m workers.host_telemetry
+        environment:
+            HOST_NAME: ${HOST_NAME:?задайте HOST_NAME в .env - каноническое имя хоста (строчные буквы, цифры, дефис, точка)}
+            ALLOWLIST_PATH: /tmp/allowlist.json
+            GATEWAY_WS_URL: ${GATEWAY_WS_URL:?задайте GATEWAY_WS_URL в .env}
+            WORKER_API_TOKEN: ${WORKER_API_TOKEN:?задайте WORKER_API_TOKEN в .env - тот же токен, что на главном сервере}
+        volumes:
+            - /proc:/host/proc:ro
+            - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
+            - /sys/devices/system/cpu:/host/sys/devices/system/cpu:ro
+        deploy:
+            resources:
+                limits:
+                    cpus: "${TELEMETRY_CPUS:-0.5}"
+                    memory: ${TELEMETRY_MEM:-256M}
+        healthcheck:
+            test: ["CMD", "python3", "-c", "import json; x = json.load(open('/tmp/allowlist.json')); assert x['version'] == 1 and x['provenance']['source'] == 'deployment' and isinstance(x['workers'], dict)"]
+            interval: 60s
+            timeout: 5s
+            retries: 3
+            start_period: 10s
+
+networks:
+    default:
+        name: ${COMPOSE_PROJECT_NAME}-network
+
+volumes:
+    # Кэш моделей HuggingFace (Whisper, embedding, GGUF) - общий для ai и ai-cuda.
+    worker-ai-models:
+        name: ${COMPOSE_PROJECT_NAME}-worker-ai-models
