@@ -2,23 +2,21 @@
 #
 # На хосте: Makefile, docker-compose.yml, .env (из .env.example); для GPU — ai.cuda.Dockerfile.
 # Клон репозитория не нужен: воркеры запускаются из готовых релизных образов Harbor
-# (${IMAGE_NS}/<образ>:${IMAGE_TAG}). Исключение — CUDA-вариант AI-воркера: он в Harbor
+# (${IMAGE_NS}/<образ>:latest). Исключение — CUDA-вариант AI-воркера: он в Harbor
 # не публикуется и собирается на самом GPU-хосте по соседнему ai.cuda.Dockerfile
-# (код приходит из опубликованного ${IMAGE_NS}/worker-ai-base:${IMAGE_TAG}).
+# (код приходит из опубликованного ${IMAGE_NS}/worker-ai-base:latest).
 #
 # Управление — только через Makefile (`make help`): он валидирует .env и не называет
 # сервисы явно в `docker compose up`, иначе Compose включил бы их профили в обход
 # COMPOSE_PROFILES.
 #
-# Один сервис = один профиль: document | audio | video | image | data | ai | ai-cuda |
+# Один сервис = один профиль: document | audio-video | audio-video-2 | image | image2 | data | ai | ai-cuda |
 # telemetry. Набор на хосте задаётся одной переменной COMPOSE_PROFILES в .env.
 #
 # Воркеры — WS-клиенты публичного gateway (GATEWAY_WS_URL) и Symfony API (API_BASE_URL);
 # KeyDB/S3 не трогают, входящих портов не открывают. Сеть и том — только Compose-owned.
 #
-# Имена контейнеров, сети и тома совпадают с корневым docker-compose.yml репозитория:
-# хост, раньше запущенный из клона с тем же COMPOSE_PROJECT_NAME, переходит на шаблон
-# без смены WORKER_ID (имён consumer'ов) и без потери кэша моделей AI.
+# При переходе между конфигурациями сверяйте WORKER_ID и тома до запуска.
 
 name: ${COMPOSE_PROJECT_NAME:?задайте COMPOSE_PROJECT_NAME в .env - уникальное имя проекта на этом хосте}
 
@@ -68,7 +66,7 @@ x-ai-env: &ai-env
     STREAM_OVERLAP_SEC: ${STREAM_OVERLAP_SEC:-2}
     TTS_ENGINE: ${TTS_ENGINE:-espeak}
     # llamacpp (встроенный) или ollama - ТОЛЬКО локальная LLM по API (на этом хосте или в
-    # его LAN). Внешние API (OpenAI-совместимые провайдеры, worker-api) - только на xakkifin.
+    # его LAN). Внешние API не входят в этот комплект.
     LLM_BACKEND: ${LLM_BACKEND:-llamacpp}
     OLLAMA_URL: ${OLLAMA_URL:-http://localhost:11434}
     OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2}
@@ -83,7 +81,7 @@ services:
     worker-libreoffice:
         <<: *worker
         profiles: ["document"]
-        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-libreoffice:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-libreoffice:latest
         pull_policy: ${WORKER_PULL_POLICY:-missing}
         container_name: ${COMPOSE_PROJECT_NAME}-worker-libreoffice
         environment:
@@ -106,13 +104,13 @@ services:
 
     # Процесс workers.ffmpeg сам открывает две WS-сессии - <WORKER_ID>-audio и
     # <WORKER_ID>-video (workers/ffmpeg/__main__.py): один контейнер = один воркер audio
-    # и один video. Включается профилем audio или video.
-    worker-ffmpeg: &ffmpeg
+    # и один video.
+    worker-audio-video: &ffmpeg
         <<: *worker
-        profiles: ["audio", "video"]
-        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ffmpeg:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        profiles: ["audio-video"]
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ffmpeg:latest
         pull_policy: ${WORKER_PULL_POLICY:-missing}
-        container_name: ${COMPOSE_PROJECT_NAME}-worker-ffmpeg
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-audio-video
         environment:
             <<: *worker-env
             WORKER_MODULE: workers.ffmpeg.worker
@@ -132,12 +130,12 @@ services:
             retries: 3
             start_period: 10s
 
-    # Второй ffmpeg-контейнер (профиль ffmpeg2): ещё один воркер audio и один video -
-    # для мощных хостов.
-    worker-ffmpeg-2:
+    # Второй ffmpeg-контейнер (профиль audio-video-2): ещё один воркер audio и один video -
+    # для хостов с достаточными ресурсами.
+    worker-audio-video-2:
         <<: *ffmpeg
-        profiles: ["ffmpeg2"]
-        container_name: ${COMPOSE_PROJECT_NAME}-worker-ffmpeg-2
+        profiles: ["audio-video-2"]
+        container_name: ${COMPOSE_PROJECT_NAME}-worker-audio-video-2
         environment:
             <<: *worker-env
             WORKER_MODULE: workers.ffmpeg.worker
@@ -149,7 +147,7 @@ services:
         <<: *worker
         # Второй экземпляр наследует те же образ, лимиты и healthcheck.
         profiles: ["image"]
-        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-image:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-image:latest
         pull_policy: ${WORKER_PULL_POLICY:-missing}
         container_name: ${COMPOSE_PROJECT_NAME}-worker-image
         environment:
@@ -184,7 +182,7 @@ services:
     worker-data:
         <<: *worker
         profiles: ["data"]
-        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-data:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-data:latest
         pull_policy: ${WORKER_PULL_POLICY:-missing}
         container_name: ${COMPOSE_PROJECT_NAME}-worker-data
         environment:
@@ -210,7 +208,7 @@ services:
     worker-ai:
         <<: *worker
         profiles: ["ai"]
-        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ai-cpu:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ai-cpu:latest
         pull_policy: ${WORKER_PULL_POLICY:-missing}
         container_name: ${COMPOSE_PROJECT_NAME}-worker-ai
         hostname: ${COMPOSE_PROJECT_NAME}-worker-ai
@@ -250,7 +248,7 @@ services:
     worker-ai-cuda:
         <<: *worker
         profiles: ["ai-cuda"]
-        image: ${AI_CUDA_IMAGE:-worker-ai-cuda:local}
+        image: worker-ai-cuda:latest
         pull_policy: build
         container_name: ${COMPOSE_PROJECT_NAME}-worker-ai-cuda
         hostname: ${COMPOSE_PROJECT_NAME}-worker-ai-cuda
@@ -292,7 +290,7 @@ services:
             context: .
             dockerfile: ai.cuda.Dockerfile
             args:
-                AI_BASE_IMAGE: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ai-base:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+                AI_BASE_IMAGE: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-ai-base:latest
                 # Проверяются `make check` при активном ai-cuda (V100: 70 и 7.0).
                 CUDA_ARCH: ${CUDA_ARCH:-}
                 TORCH_CUDA_ARCH: ${TORCH_CUDA_ARCH:-}
@@ -313,7 +311,7 @@ services:
     # репозитория). Воркеры от этого сервиса не зависят.
     host-telemetry:
         profiles: ["telemetry"]
-        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-host-telemetry:${IMAGE_TAG:?задайте IMAGE_TAG в .env}
+        image: ${IMAGE_NS:?задайте IMAGE_NS в .env}/worker-host-telemetry:latest
         pull_policy: ${WORKER_PULL_POLICY:-missing}
         container_name: ${COMPOSE_PROJECT_NAME}-host-telemetry
         restart: unless-stopped

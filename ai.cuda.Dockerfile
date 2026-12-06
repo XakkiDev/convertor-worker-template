@@ -6,8 +6,8 @@
 # LOCAL build on the GPU host — NOT published to Harbor.
 #
 # Build args:
-#   AI_BASE_IMAGE    published code artifact (default: harbor.xakki.ru/convertor/worker-ai-base:latest)
-#   CUDA_DEVEL_IMAGE CUDA devel image used to compile llama-cpp-python (default: nvidia/cuda:12.8.0-devel-ubuntu24.04)
+#   AI_BASE_IMAGE    published code artifact (default: registry.example.invalid/convertor/worker-ai-base:latest)
+#   CUDA_DEVEL_IMAGE CUDA devel image used to compile llama-cpp-python (default: docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04)
 #   CUDA_ARCH        GPU compute capability as integer (e.g. 86 for RTX 3080/3090).
 #                    Wired into CMAKE_CUDA_ARCHITECTURES and TORCH_CUDA_ARCH_LIST.
 #   TORCH_CUDA_ARCH  TORCH_CUDA_ARCH_LIST dotted form (e.g. "8.6" when CUDA_ARCH=86).
@@ -27,8 +27,8 @@
 # image) but skips compilation entirely; the image is cached after the first pull.
 
 # Global ARGs — must be declared before any FROM that references them
-ARG AI_BASE_IMAGE=harbor.xakki.ru/convertor/worker-ai-base:latest
-ARG CUDA_DEVEL_IMAGE=nvidia/cuda:12.8.0-devel-ubuntu24.04
+ARG AI_BASE_IMAGE=registry.example.invalid/convertor/worker-ai-base:latest
+ARG CUDA_DEVEL_IMAGE=docker.io/nvidia/cuda:12.9.1-devel-ubuntu24.04@sha256:e542739fcaa4f45da5add8c4cf5769783a61628b2518304a5bbe4ace468b8c8f
 
 # ── Stage 1: optional llama.cpp CUDA compilation ─────────────────────────────
 FROM ${CUDA_DEVEL_IMAGE} AS llamacpp-build
@@ -50,7 +50,7 @@ RUN mkdir -p /build/wheels && \
 FROM ${AI_BASE_IMAGE} AS aibase
 
 # ── Stage 3: runtime — nvidia cuDNN + Python from apt ────────────────────────
-FROM nvidia/cuda:12.8.0-cudnn-runtime-ubuntu24.04
+FROM docker.io/nvidia/cuda:12.9.1-cudnn-runtime-ubuntu24.04@sha256:bcf8f5037535884fffbde1c1584af29e9eccc3f432d1cb05a5216a1184af12d8
 
 ARG CUDA_ARCH=86
 ARG WITH_LLAMACPP=0

@@ -2,8 +2,8 @@
 #
 # На хосте: Makefile, docker-compose.yml, .env (из .env.example); для GPU — ai.cuda.Dockerfile.
 # Все параметры хоста - только в .env; набор воркеров - COMPOSE_PROFILES.
-# Цели никогда не перечисляют сервисы в `docker compose up/pull/build`: явное имя
-# сервиса включает его профиль в обход COMPOSE_PROFILES.
+# `up` опирается на COMPOSE_PROFILES. Адресный pull/build допустим лишь
+# для сервисов из уже разрешённой Compose-модели.
 #
 #   make check                 проверить .env и compose без запуска
 #   make up                    pull + up -d, дождаться healthy
@@ -31,7 +31,7 @@ WAIT_TIMEOUT ?= 900
 # Единственный источник настроек - файл окружения. Переменные из окружения оболочки
 # перебили бы его молча (Compose ставит их выше --env-file), поэтому ключевые не передаём.
 unexport COMPOSE_PROFILES COMPOSE_PROJECT_NAME COMPOSE_FILE COMPOSE_ENV_FILES
-unexport WORKER_API_TOKEN HOST_NAME GATEWAY_WS_URL API_BASE_URL WS_CHUNKED_RESULT_UPLOAD IMAGE_NS IMAGE_TAG
+unexport WORKER_API_TOKEN HOST_NAME GATEWAY_WS_URL API_BASE_URL WS_CHUNKED_RESULT_UPLOAD IMAGE_NS
 
 COMPOSE := docker compose --project-directory "$(TEMPLATE_DIR)" -f "$(TEMPLATE_DIR)/docker-compose.yml" --env-file "$(ENV_PATH)"
 
@@ -85,11 +85,10 @@ check: ## Проверить .env и compose без запуска: config -q, �
 	@$(LOAD)
 	printf 'docker compose %s, файл окружения %s\n' "$$(docker compose version --short 2>/dev/null || echo '?')" "$(ENV_PATH)"
 	$(COMPOSE) config -q
-	[ -n "$$services" ] || die "COMPOSE_PROFILES не включает ни одного сервиса (document,audio,video,ffmpeg2,image,data,ai,ai-cuda,telemetry)"
+	[ -n "$$services" ] || die "COMPOSE_PROFILES не включает ни одного сервиса (document,audio-video,audio-video-2,image,image2,data,ai,ai-cuda,telemetry)"
 	project="$$(cfg name)"
 	[[ "$$project" =~ ^[a-z0-9][a-z0-9_-]*$$ ]] || die "COMPOSE_PROJECT_NAME='$$project': только строчные буквы, цифры, '-' и '_'"
 	case "$$project" in
-	  xakki-convertor) die "COMPOSE_PROJECT_NAME=xakki-convertor занят главным сервером: WORKER_ID совпадут" ;;
 	  *change*|*CHANGE*) die "COMPOSE_PROJECT_NAME='$$project' похож на плейсхолдер" ;;
 	esac
 	host="$$(cfg WORKER_HOST)"; [ -n "$$host" ] || host="$$(cfg HOST_NAME)"
@@ -136,20 +135,28 @@ up: check ## pull + up -d, дождаться healthy (на GPU-хосте пр�
 	  docker image inspect "$$base" >/dev/null 2>&1 || run docker pull "$$base"
 	fi
 	$(AI_PROVENANCE)
-	run $(COMPOSE) up -d --remove-orphans --wait --wait-timeout $(WAIT_TIMEOUT)
+	run $(COMPOSE) up -d --wait --wait-timeout $(WAIT_TIMEOUT)
 	run $(COMPOSE) ps
 
 .PHONY: update
 update: check ## Свежие :latest (+ на GPU: свежий worker-ai-base и пересборка CUDA), пересоздать только изменившиеся
 	@$(LOAD)
-	run $(COMPOSE) pull
+	# --policy always перебивает pull_policy: never у локальных образов.
+	published=()
+	for service in $$services; do
+	  case "$$(svc_image "$$service")" in
+	    */worker-libreoffice:latest|*/worker-ffmpeg:latest|*/worker-image:latest|*/worker-data:latest|*/worker-ai-cpu:latest|*/worker-host-telemetry:latest) published+=("$$service") ;;
+	  esac
+	done
+	if (( $${#published[@]} )); then
+	  run $(COMPOSE) pull --ignore-buildable --policy always "$${published[@]}"
+	fi
 	if has worker-ai-cuda; then
 	  run docker pull "$$(cfg AI_BASE_IMAGE)"
 	  $(AI_PROVENANCE)
-	  run $(COMPOSE) build --pull
+	  run $(COMPOSE) build --pull worker-ai-cuda
 	fi
-	$(AI_PROVENANCE)
-	run $(COMPOSE) up -d --remove-orphans --wait --wait-timeout $(WAIT_TIMEOUT)
+	run $(COMPOSE) up -d --no-build --pull never --wait --wait-timeout $(WAIT_TIMEOUT)
 	run $(COMPOSE) ps
 
 .PHONY: build-ai-cuda
